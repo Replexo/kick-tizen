@@ -702,7 +702,7 @@
       var av = K.el('img', 'acct-avatar'), slug = user.slug || user.name;
       av.src = user.avatar ? K.helper.url(user.avatar) : 'img/default_avatar.png';
       row(av, user.name || K.t('Kick account'), K.t(K.auth.lastError ? 'Profile not loaded · OK to retry' : 'Your channel'), function () {
-        if (!user.name) { K.auth.refreshUser(function () { K.app.reload('settings'); }); return; }
+        if (!user.name || K.auth.lastError) { K.auth.refreshUser(function () { K.app.reload('settings'); }); return; }
         K.app.push(screens.channel({ slug: slug, name: user.name, avatar: user.avatar }));
       });
       // Other signed-in accounts, and adding one (the QR sign-in again).
@@ -740,13 +740,11 @@
     toggle('ic_content', K.t('Hide 18+ streams'), function () { return K.prefs.hideMature; }, content('hideMature'));
     toggle('ic_content', K.t('Hide Pools, Hot Tubs & Bikinis'), function () { return K.prefs.hidePools; }, content('hidePools'));
     toggle('ic_content', K.t('Hide VRChat'), function () { return K.prefs.hideVr; }, content('hideVr'));
-    // Which streams Kick lists; follows the app language until chosen here.
-    // Which streams Kick lists: chosen here, or automatic (the country's language, else the app's).
+    // Which streams Kick lists: all languages until one is chosen here.
     function languageLabel(code) { return code === 'all' ? K.t('All languages') : K.langName(code); }
-    function contentLanguageName() { return (K.prefs.contentLanguage ? '' : K.t('Automatic') + ' · ') + languageLabel(K.contentLanguage()); }
+    function contentLanguageName() { return languageLabel(K.contentLanguage()); }
     row('ic_language', K.t('Content language'), contentLanguageName(), function (v) {
-      var auto = K.prefs.countryLanguage || K.prefs.language;
-      var list = [{ id: '', label: K.t('Automatic') + ' (' + languageLabel(auto) + ')' }, { id: 'all', label: K.t('All languages') }]
+      var list = [{ id: '', label: K.t('All languages') }]
         .concat(K.streamLanguages.map(function (c) { return { id: c, label: K.langName(c) }; }).sort(function (a, b) { return a.label.localeCompare(b.label); }));
       K.modal.options(K.t('Content language'), list, K.prefs.contentLanguage || '', function (id) {
         if (id) { K.prefs.contentLanguage = id; } else { delete K.prefs.contentLanguage; }

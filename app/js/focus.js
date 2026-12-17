@@ -21,13 +21,14 @@
   };
 
   focus.set = function (el, noScroll) {
-    if (focus.current && focus.current !== el) { focus.current.classList.remove('focused'); }
+    if (focus.current && focus.current !== el) { focus.current.classList.remove('focused'); if (focus.current._blur) { focus.current._blur(); } }
     focus.current = el || null;
     if (!el) { return; }
     el.classList.add('focused');
     if (focus.scope) { focus.scope._last = el; }
     if (!noScroll) { focus.reveal(el); }
     if (el._focus) { el._focus(el); }
+    if (el._warm) { el._warm(); }
   };
 
   focus.move = function (dir) {

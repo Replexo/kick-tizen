@@ -41,7 +41,9 @@
   };
 
   // Language of the listed streams: Account › Content language, else the country's, else the app language.
-  K.contentLanguage = function () { return K.prefs.contentLanguage || K.prefs.countryLanguage || K.prefs.language; };
+  // All languages unless one is chosen in Settings, like kick.com: a country's language alone
+  // left whole categories empty and the biggest streams out of the lists.
+  K.contentLanguage = function () { return K.prefs.contentLanguage || 'all'; };
 
   // The country's language is looked up at every start and used from the next one (the lists
   // shouldn't change under the viewer); the very first start waits for it, at most ~4 s.

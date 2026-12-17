@@ -4,14 +4,17 @@
    Rewinding switches to the running stream's recording (from the channel's videos list): it
    holds the whole stream so far. The helper cuts it to start at the segment holding the target
    (`&from=`), so AVPlay doesn't load the recording's beginning first; state.base is where the
-   cut playlist starts. Modes: 'live', 'dvr' (rewound live stream), 'vod' (clip or past broadcast). */
+   cut playlist starts. A short rewind first asks the helper for the part of the live stream it
+   still holds in memory (/mem.m3u8, state.mem), which opens much faster than the recording.
+   Modes: 'live', 'dvr' (rewound live stream), 'vod' (clip or past broadcast). */
 (function (K) {
   'use strict';
 
-  var IDLE_MS = 4 * 3600 * 1000, OVERLAY_MS = 6000, SEEK_APPLY_MS = 800, LIVE_SNAP_S = 20, RETRIES = 2, START_MS = 25000;
+  var IDLE_MS = 4 * 3600 * 1000, OVERLAY_MS = 6000, SEEK_APPLY_MS = 500, LIVE_SNAP_S = 8, RETRIES = 2, START_MS = 25000;
   var state = null, seq = 0, shown = false, paused = false, seek = null;
   var overlayTimer = null, refreshTimer = null, idleTimer = null, clockTimer = null, seekTimer = null, startTimer = null, resumeTimer = null;
   var matureOk = {};  // channels whose 18+ warning was accepted in this session
+  var warmed = {}, warmTimer = null, WARM_MS = 60000;  // channels looked up while their card was focused
 
   function av() { return window.webapis && webapis.avplay; }
   function errText(e) { return e && typeof e === 'object' ? (e.message || e.name || String(e)) : String(e); }
@@ -74,7 +77,7 @@
     }
     status('error', title, detail, [[K.t('Try again'), function () { state.retries = 0; retry(); }, true], [K.t('Back'), close]]);
   }
-  function retry() { if (state.mode === 'dvr') { startDvr(state.dvrTarget); } else { reload(); } }
+  function retry() { if (state.mode === 'dvr' && state.rec) { startDvr(state.dvrTarget); } else if (state.mode === 'dvr') { goLive(); } else { reload(); } }
 
   // ---- what is playing ----
   function channelInfo() {
@@ -124,8 +127,9 @@
     K.$('ovUptime').textContent = K.hms(pos);
     K.$('seekBar').classList.toggle('seeking', !!seek);
     if (state.mode === 'vod') { end.textContent = '/ ' + K.hms(max); end.className = 'seek-end'; }
-    // Live: uptime only, as in the official app; streams without a recording say up front that they can't rewind.
-    else if (live) { end.textContent = state.rec ? '' : K.t('Rewind not available'); end.className = 'seek-end live'; }
+    // Live: uptime only, as in the official app. The last minute or two rewinds from memory even
+    // when Kick's recording didn't load, so no "can't rewind" note.
+    else if (live) { end.textContent = ''; end.className = 'seek-end live'; }
     else { end.textContent = K.t('{t} behind live', { t: '−' + K.hms(max - pos) }); end.className = 'seek-end behind'; }
   }
 
@@ -331,9 +335,9 @@
   }
 
   // Resolutions of a master playlist (fetched through the helper); a media playlist gives just "Auto".
-  // Live streams: the helper lists only the newest LIVE_EDGE_S seconds, so AVPlay starts ~6 s behind
-  // live, as the official app's player keeps it.
-  var LIVE_EDGE_S = 8;
+  // Live streams: the helper lists only the newest LIVE_EDGE_S seconds (two 2 s segments), so AVPlay
+  // starts about 3 s behind live instead of 18 s.
+  var LIVE_EDGE_S = 3;
   function liveUrl(master) { return proxied(master) + (K.helper.ready() ? '&edge=' + LIVE_EDGE_S : ''); }
 
   function loadQualities(master, done, live) {
@@ -348,7 +352,10 @@
     x.send();
   }
 
-  function pick(list) { return list.filter(function (x) { return x.id === state.quality; })[0] || list[0]; }
+  // "Auto" plays the best resolution as it is: AVPlay's own switching stops the picture for ~2 s
+  // each time. list[1] is the highest one (parseQualities), list[0] the master playlist.
+  function pickFrom(list, quality) { return list.filter(function (x) { return quality !== 'auto' && x.id === quality; })[0] || list[1] || list[0]; }
+  function pick(list) { return pickFrom(list, state.quality); }
 
   function chooseQuality() {
     var single = state.qualities.length < 2;
@@ -359,13 +366,86 @@
       K.prefs.quality = id;
       K.savePrefs();
       shown = false;
-      if (state.mode === 'dvr') { return startDvr(position()); }
+      if (state.mode === 'dvr') { return state.rec ? startDvr(position()) : goLive(); }
       status('', K.$('ovName').textContent, K.t('Switching to {q}…', { q: qualityLabel() }));
       start(pick(state.qualities), ++seq, state.mode === 'live' ? 0 : position());
     });
   }
 
   // ---- playback ----
+  function listener(my) {
+    return {
+      onbufferingstart: function () {},
+      onbufferingprogress: function (pct) { if (my === seq && !shown) { K.$('playerStatus').querySelector('.ps-detail').textContent = K.t('Buffering {n} %', { n: pct }); } },
+      onbufferingcomplete: function () { if (my === seq) { reveal(); } },
+      oncurrentplaytime: function (ms) { if (my === seq) { state.pos = ms; if (!shown) { reveal(); } } },
+      onstreamcompleted: function () { if (my === seq) { completed(); } },
+      onerror: function (e) { if (my === seq) { fail(K.t('Playback error'), errText(e)); } },
+      onevent: function () {}, onsubtitlechange: function () {}, ondrmevent: function () {}
+    };
+  }
+
+  // ---- preview in a focused stream card ----
+  // The card's picture area turns into a hole (html.peek, #peekHole paints the page around it) and
+  // AVPlay plays the stream there, with sound (muting shows the TV's mute icon). OK on that card
+  // keeps this player running full screen.
+  var peek = null, peekSeq = 0;
+  function startPeek(s, el, list) {
+    var p = av(), q = pickFrom(list, K.prefs.quality), my = ++peekSeq;
+    if (!p || state || (peek && peek.slug === s.slug)) { return; }
+    stopPeek();
+    // Whole pixels: the TV writes fractions with the menu language's decimal comma, which CSS rejects.
+    var b = el.getBoundingClientRect(), r = { left: Math.round(b.left), top: Math.round(b.top), width: Math.round(b.width), height: Math.round(b.height) }, hole = K.$('peekHole');
+    peek = { slug: s.slug, el: el, q: q, my: my, playing: false };
+    try {
+      avStop();
+      p.open(q.url);
+      p.setDisplayRect(r.left, r.top, r.width, r.height);
+      // Letterbox mode shows nothing in an area smaller than the screen on a 2019 set; the card is 16:9 anyway.
+      p.setDisplayMethod('PLAYER_DISPLAY_MODE_FULL_SCREEN');
+      try { p.setBufferingParam('PLAYER_BUFFER_FOR_PLAY', 'PLAYER_BUFFER_SIZE_IN_SECOND', 2); } catch (e) { /* older firmware */ }
+      p.setListener({
+        oncurrentplaytime: function () {
+          if (!peek || peek.my !== my || peek.playing) { return; }
+          peek.playing = true;
+          // The row may still have been sliding when the player opened: measure again.
+          var b2 = el.getBoundingClientRect();
+          if (Math.round(b2.left) !== r.left || Math.round(b2.top) !== r.top) {
+            r = { left: Math.round(b2.left), top: Math.round(b2.top), width: Math.round(b2.width), height: Math.round(b2.height) };
+            try { p.setDisplayRect(r.left, r.top, r.width, r.height); } catch (e) { /* keep the first place */ }
+          }
+          hole.style.cssText = 'left:' + r.left + 'px;top:' + r.top + 'px;width:' + r.width + 'px;height:' + r.height + 'px';
+          document.documentElement.classList.add('peek');
+          el.classList.add('peeking');
+        },
+        onerror: function () { if (peek && peek.my === my) { stopPeek(); } },
+        onbufferingstart: function () {}, onbufferingprogress: function () {}, onbufferingcomplete: function () {},
+        onstreamcompleted: function () { if (peek && peek.my === my) { stopPeek(); } },
+        onevent: function () {}, onsubtitlechange: function () {}, ondrmevent: function () {}
+      });
+      p.prepareAsync(function () { if (peek && peek.my === my) { try { p.play(); } catch (e) { stopPeek(); } } }, function () { if (peek && peek.my === my) { stopPeek(); } });
+    } catch (e) { stopPeek(); }
+  }
+  // keep: the player is taken over by K.player.open, so it must not be stopped.
+  function stopPeek(keep) {
+    if (!peek) { return; }
+    var el = peek.el;
+    peek = null;
+    peekSeq++;
+    el.classList.remove('peeking');
+    document.documentElement.classList.remove('peek');
+    if (!keep && !state) { avStop(); }
+  }
+  // OK on the previewed card: the running player goes full screen with the main listener.
+  function adopt(my) {
+    var p = av();
+    try { p.setListener(listener(my)); p.setDisplayRect(0, 0, 1920, 1080); } catch (e) { return start(pick(state.qualities), my, 0); }
+    try { state.source = sourceLabel(p); } catch (e) { /* unknown */ }
+    reveal();
+  }
+  document.addEventListener('visibilitychange', function () { if (document.hidden) { stopPeek(); } });
+  window.addEventListener('unload', function () { stopPeek(); });
+
   // Open one playlist URL; startSec > 0 seeks there (from the playlist's start) before playing.
   function start(q, my, startSec) {
     var p = av();
@@ -377,15 +457,9 @@
       p.open(q.url);
       p.setDisplayRect(0, 0, 1920, 1080);
       p.setDisplayMethod('PLAYER_DISPLAY_MODE_LETTER_BOX');
-      p.setListener({
-        onbufferingstart: function () {},
-        onbufferingprogress: function (pct) { if (my === seq && !shown) { K.$('playerStatus').querySelector('.ps-detail').textContent = K.t('Buffering {n} %', { n: pct }); } },
-        onbufferingcomplete: function () { if (my === seq) { reveal(); } },
-        oncurrentplaytime: function (ms) { if (my === seq) { state.pos = ms; if (!shown) { reveal(); } } },
-        onstreamcompleted: function () { if (my === seq) { completed(); } },
-        onerror: function (e) { if (my === seq) { fail(K.t('Playback error'), errText(e)); } },
-        onevent: function () {}, onsubtitlechange: function () {}, ondrmevent: function () {}
-      });
+      // Start once 2 s are in instead of AVPlay's default (several seconds).
+      try { p.setBufferingParam('PLAYER_BUFFER_FOR_PLAY', 'PLAYER_BUFFER_SIZE_IN_SECOND', 2); } catch (e) { /* older firmware */ }
+      p.setListener(listener(my));
       p.prepareAsync(function () {
         if (my !== seq) { return; }
         function go() { if (my === seq) { try { p.play(); } catch (e) { fail(K.t('Cannot play'), errText(e)); } } }
@@ -409,7 +483,8 @@
   }
 
   function completed() {
-    if (state.mode === 'dvr') { goLive(); return; }
+    // The part in memory ends where live was when it opened: go on in the recording.
+    if (state.mode === 'dvr') { if (state.mem && state.rec) { startDvr(position()); } else { goLive(); } return; }
     if (state.mode === 'vod') {
       if (state.item.kind === 'video') { K.resume.save(state.item, 0); }
       if (state.index < state.list.length - 1) { zap(1); return; }
@@ -423,7 +498,7 @@
 
   function loadLive() {
     var my = ++seq, s = state.stream;
-    avStop();
+    if (!state.adopt) { avStop(); }  // a preview being taken over keeps playing
     shown = false;
     setPaused(false);
     hideOverlay();
@@ -431,7 +506,9 @@
     state.base = 0;
     armStart(my);
     status('', s.name || s.slug, K.t('Loading stream…'));
-    K.api.channel(s.slug, function (err, ch) {
+    var w = warmed[s.slug], warmList = w && w.list;
+    delete warmed[s.slug];
+    (w && Date.now() - w.at < WARM_MS ? function (cb) { cb(null, w.ch); } : function (cb) { K.api.channel(s.slug, cb); })(function (err, ch) {
       if (my !== seq) { return; }
       if (err || !ch || typeof ch !== 'object') { return fail(K.t('Kick did not answer.'), err && err.status ? 'HTTP ' + err.status : K.t('Check the network connection.')); }
       state.channel = ch;
@@ -451,16 +528,20 @@
         // The running stream's recording, for rewinding.
         K.api.channelVideos(ch.slug, function (e, vids) {
           var cur = (vids || []).filter(function (v) { return v.live; })[0];
-          if (state && state.channel === ch) { state.rec = cur ? { master: cur.url, qualities: null } : null; warmRec(); }
+          function use(master) { if (state && state.channel === ch) { state.rec = master ? { master: master, qualities: null } : null; warmRec(); } }
+          if (!cur || cur.url) { return use(cur && cur.url); }
+          K.api.playback(cur.uuid, function (err, p) { use(p.dvr); });
         });
         K.helper.wait(function () {
           if (my !== seq) { return; }
           if (!K.helper.ready()) { return fail(K.t('Helper did not start'), K.t('The stream helper service is not running. Try again.')); }
-          loadQualities(ch.playback_url, function (list) {
+          (warmList ? function (cb) { cb(warmList); } : function (cb) { loadQualities(ch.playback_url, cb, true); })(function (list) {
             if (my !== seq) { return; }
             state.liveQualities = state.qualities = list;
-            start(pick(list), my, 0);
-          }, true);
+            var a = state.adopt;
+            state.adopt = null;
+            if (a && a.playing && a.q.url === pick(list).url) { adopt(my); } else { start(pick(list), my, 0); }
+          });
         }, true);
       });
     });
@@ -480,11 +561,16 @@
     checkFollow();
     K.helper.wait(function () {
       if (my !== seq) { return; }
-      loadQualities(it.url, function (list) {
-        if (my !== seq) { return; }
-        state.qualities = list;
-        start(pick(list), my, atSec || 0);
-      });
+      function play(url) {
+        if (!url) { return fail(K.t('Cannot play'), K.t('Kick did not answer.')); }
+        loadQualities(url, function (list) {
+          if (my !== seq) { return; }
+          state.qualities = list;
+          start(pick(list), my, atSec || 0);
+        });
+      }
+      if (it.url || !it.uuid) { return play(it.url); }
+      K.api.playback(it.uuid, function (err, p) { if (my === seq) { play(p.vod); } });
     }, true);
   }
 
@@ -522,8 +608,35 @@
     if (state && state.rec && shown && state.kind === 'live' && K.helper.ready()) { recInfo(state.rec, 0, function () {}); }
   }
 
+  // Rewind to targetSec (seconds since the stream started): from memory if the helper still has
+  // it, else from the recording.
+  function rewindTo(targetSec) {
+    // The helper keeps the moment by this TV's clock: now minus how far behind live the target is.
+    var my = ++seq, x = new XMLHttpRequest();
+    var url = K.HELPER + '/mem.m3u8?at=' + Math.round(Date.now() - (liveEdge() - targetSec) * 1000);
+    function fallback() { if (my !== seq) { return; } if (state.rec) { startDvr(targetSec); } else { seq++; drawSeek(); } }
+    if (!K.helper.ready()) { return fallback(); }
+    x.open('GET', url, true);
+    x.timeout = 3000;
+    x.onload = function () {
+      if (my !== seq || x.status !== 200) { return fallback(); }
+      // The memory starts at a segment (2 s) boundary: close enough to start right there.
+      shown = false;
+      state.dvrTarget = targetSec;
+      state.mem = true;
+      state.base = targetSec;
+      setMode('dvr');
+      status('', channelInfo().name, K.t('Rewinding…'));
+      state.qualities = [{ id: 'auto', label: K.t('Auto'), url: url }];
+      start(state.qualities[0], my, 0);
+    };
+    x.onerror = x.ontimeout = fallback;
+    x.send();
+  }
+
   function startDvr(targetSec) {
     var my = ++seq, rec = state.rec;
+    state.mem = false;
     shown = false;
     state.dvrTarget = targetSec;
     setMode('dvr');
@@ -544,6 +657,7 @@
   function goLive() {
     var my = ++seq;
     shown = false;
+    state.mem = false;
     state.pos = 0;
     state.base = 0;
     setMode('live');
@@ -555,7 +669,7 @@
   // Left/right: 10 s steps, 30 s after a few presses, 2 min when held; applied after a short pause.
   function nudge(dir) {
     if (!shown) { return; }
-    if (state.mode === 'live' && ((!seek && dir > 0) || !state.rec)) { return; }
+    if (state.mode === 'live' && !seek && dir > 0) { return; }
     if (!seek) { seek = { target: position(), presses: 0 }; }
     seek.presses++;
     var step = seek.presses > 8 ? 120 : seek.presses > 3 ? 30 : 10;
@@ -572,11 +686,11 @@
     if (!seek || !state) { return; }
     var target = seek.target;
     seek = null;
-    if (state.mode === 'live') { if (target < liveEdge() - LIVE_SNAP_S) { startDvr(target); } else { drawSeek(); } return; }
+    if (state.mode === 'live') { if (target < liveEdge() - LIVE_SNAP_S) { rewindTo(target); } else { drawSeek(); } return; }
     if (state.mode === 'dvr' && target >= liveEdge() - LIVE_SNAP_S) { goLive(); return; }
     var p = av(), ms = Math.floor((target - (state.base || 0)) * 1000);
     // Before the cut recording starts, or past the part it had when it opened: cut it again.
-    if (state.mode === 'dvr' && (ms < 0 || (state.durationMs && ms > state.durationMs - 5000))) { startDvr(target); return; }
+    if (state.mode === 'dvr' && (ms < 0 || (state.durationMs && ms > state.durationMs - 5000))) { rewindTo(target); return; }
     if (state.durationMs) { ms = Math.min(ms, state.durationMs - 1000); }
     state.pos = Math.max(0, ms);
     try { p.seekTo(state.pos, function () {}, function () { drawSeek(); }); } catch (e) { drawSeek(); }
@@ -666,12 +780,14 @@
   K.player = {
     warm: function () { K.helper.wait(function () {}); },
     isOpen: function () { return !!state; },
+    unpeek: function (el) { if (peek && peek.el === el) { stopPeek(); } },
 
     // Live stream: stream = { slug, name, avatar, ... }; list/index for CH+/CH-.
     open: function (stream, list, index) {
-      var chat = state ? state.chat : K.prefs.chat;
+      var chat = state ? state.chat : K.prefs.chat, a = peek && peek.slug === stream.slug && !state ? peek : null;
+      stopPeek(!!a);
       begin();
-      state = { kind: 'live', stream: stream, list: list || [stream], index: index || 0, channel: null, qualities: [], quality: K.prefs.quality, chat: chat, retries: 0, base: 0 };
+      state = { kind: 'live', stream: stream, list: list || [stream], index: index || 0, channel: null, qualities: [], quality: K.prefs.quality, chat: chat, retries: 0, base: 0, adopt: a };
       loadLive();
     },
 
@@ -694,6 +810,43 @@
     },
 
     raid: raid,
+
+    // While a stream card stays focused (up to 30 s): look its channel up, then every 2 s have the
+    // helper download the newest segments, so OK starts the picture from memory.
+    preload: function (s, el, near) {
+      clearTimeout(warmTimer);
+      if (!s || !s.slug) { return; }
+      // The cards beside it are likely next: look their channels up too, for a faster preview there.
+      function lookUp(o) {
+        if (!o || !o.slug || warmed[o.slug]) { return; }
+        K.api.channel(o.slug, function (err, ch) { if (!err && ch && typeof ch === 'object' && ch.playback_url && ch.livestream) { warmed[o.slug] = { ch: ch, at: Date.now() }; } });
+      }
+      var until = Date.now() + 30000;
+      function segments() {
+        var w = warmed[s.slug];
+        if (!w || state || K.focus.current !== el || Date.now() > until || !K.helper.ready()) { return; }
+        (w.list ? function (cb) { cb(w.list); } : function (cb) { loadQualities(w.ch.playback_url, function (list) { w.list = list; cb(list); }, true); })(function (list) {
+          if (state || K.focus.current !== el) { return; }
+          if (!((w.ch.livestream || {}).is_mature && !matureOk[s.slug])) { startPeek(s, el, list); }
+          var x = new XMLHttpRequest();
+          x.open('GET', pickFrom(list, K.prefs.quality).url + '&warm=1', true);
+          x.send();
+          warmTimer = setTimeout(segments, 2000);
+        });
+      }
+      warmTimer = setTimeout(function () {
+        var now = Date.now();
+        Object.keys(warmed).forEach(function (k) { if (now - warmed[k].at > WARM_MS) { delete warmed[k]; } });
+        if (state || K.focus.current !== el) { return; }
+        if (warmed[s.slug]) { (near || []).forEach(lookUp); return segments(); }
+        K.api.channel(s.slug, function (err, ch) {
+          (near || []).forEach(lookUp);
+          if (err || !ch || typeof ch !== 'object' || !ch.playback_url || !ch.livestream) { return; }
+          warmed[s.slug] = { ch: ch, at: Date.now() };
+          segments();
+        });
+      }, 200);
+    },
 
     ended: function () {
       if (!state) { return; }
@@ -727,7 +880,10 @@
       armOverlay();
       if (k === 'enter') {
         if (onSeek) { if (seek) { applySeek(); } else { togglePause(); } } else if (K.focus.current && K.focus.current._select) { K.focus.current._select(); }
-      } else if (!K.focus.move(k) && k === 'up') { K.poll.enter(); }
+      } else if (!K.focus.move(k)) {
+        // Up past the buttons hides the controls (Up again shows them, or goes into a poll).
+        if (k === 'up') { hideOverlay(); }
+      }
     }
   };
 })(window.K);

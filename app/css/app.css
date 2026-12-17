@@ -27,6 +27,12 @@ html { overflow: hidden; }
 html, body { margin: 0; width: 1920px; height: 1080px; background: var(--bg); color: var(--text); font-family: Inter, sans-serif;
   font-size: 24px; -webkit-font-smoothing: antialiased; }
 html.playing, html.playing body { background: transparent; }
+/* Live preview in a focused card (player.js startPeek): the video plane shows through a hole. */
+html.peek, html.peek body { background: transparent; }
+#peekHole { display: none; position: fixed; z-index: -1; border-radius: var(--radius); box-shadow: 0 0 0 4000px var(--bg); }
+html.peek #peekHole { display: block; }
+.card.peeking { background: transparent; }
+.card.peeking > img.thumb { opacity: 0; transition: opacity .3s; }
 html.playing #screens, html.playing #nav { display: none; }
 img { display: block; }
 /* a picture not asked for yet would draw the browser's empty-image frame */

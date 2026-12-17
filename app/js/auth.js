@@ -5,7 +5,7 @@
 (function (K) {
   'use strict';
 
-  var KEY = 'kick.auth', LIST = 'kick.accounts', CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789', POLL_MS = 3000, EXPIRE_MS = 10 * 60 * 1000;
+  var KEY = 'kick.auth', LIST = 'kick.accounts', CODE_CHARS = '0123456789', POLL_MS = 3000, EXPIRE_MS = 10 * 60 * 1000;
   var saved = K.store.get(KEY, null) || {}, accounts = K.store.get(LIST, []);
   if (saved.token && !accounts.some(function (a) { return a.token === saved.token; })) { accounts.unshift({ token: saved.token, user: saved.user || null }); }
 
@@ -31,7 +31,7 @@
   }
 
   function code() {
-    var b = new Uint8Array(6), out = '', i;
+    var b = new Uint8Array(6), out = '', i;  // 6 digits, as the official TV app
     if (window.crypto && crypto.getRandomValues) { crypto.getRandomValues(b); } else { for (i = 0; i < 6; i++) { b[i] = Math.floor(Math.random() * 256); } }
     for (i = 0; i < 6; i++) { out += CODE_CHARS.charAt(b[i] % CODE_CHARS.length); }
     return out;
@@ -106,7 +106,7 @@
 
     // onState({ phase: 'waiting'|'expired'|'success', url, code, note }). Returns { stop }.
     link: function (onState) {
-      var uuid = K.uuid(), key = code(), url = 'https://kick.com/tv/login?uuid=' + uuid + '&code=' + key;
+      var uuid = K.uuid().toUpperCase(), key = code(), url = 'https://kick.com/tv/login?uuid=' + uuid + '&code=' + key;
       var stopped = false, timer = null, started = Date.now();
       function poll() {
         if (stopped) { return; }

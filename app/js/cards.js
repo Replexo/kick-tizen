@@ -162,6 +162,8 @@
     return function (s, i, list) {
       var c = cards.stream(s);
       c._select = function () { K.player.open(s, list, i); };
+      c._warm = function () { K.player.preload(s, c, [list[i - 1], list[i + 1]]); };
+      c._blur = function () { K.player.unpeek(c); };
       return c;
     };
   };

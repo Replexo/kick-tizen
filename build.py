@@ -17,6 +17,10 @@ SKIP = re.compile(r"(^|/)(\.|__pycache__/)|(^|/)(author-signature|signature\d*)\
 
 def main():
     version = re.search(r'<widget[^>]*\sversion="([^"]+)"', (APP / "config.xml").read_text()).group(1)
+    # The app's own idea of its version (update check, App information) must match the package.
+    core = re.search(r"VERSION: '([^']+)'", (APP / "js" / "core.js").read_text()).group(1)
+    if core != version:
+        raise SystemExit("js/core.js says %s, config.xml says %s" % (core, version))
     out = ROOT / "dist" / ("Kick-%s.wgt" % version)
     out.parent.mkdir(exist_ok=True)
     files = sorted(p for p in APP.rglob("*") if p.is_file() and not SKIP.search(p.relative_to(APP).as_posix()))

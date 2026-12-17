@@ -68,7 +68,9 @@
     // ignores ascending order, so that one comes from kick.com's older list (needs the slug).
     streams: function (categoryId, page, cb, sort, categorySlug) {
       sort = sort || 'viewer_count_desc';
-      if (sort === 'viewer_count_asc') { return K.api.streamsAsc(categorySlug, page, cb); }
+      if (sort === 'viewer_count_asc') {
+        return K.contentLanguage() === 'all' ? K.api.streamsAsc(categorySlug, page, cb) : K.api.streamsAscLang(categoryId, page, cb);
+      }
       var key = (categoryId || '') + '|' + K.contentLanguage() + '|' + sort + '|', cursor = page > 1 ? cursors[key + page] : '';
       if (page > 1 && !cursor) { return cb(null, [], false); }
       var url = WEB + '/livestreams?limit=24&sort=' + sort + langParam() + (categoryId ? '&category_id=' + categoryId : '') +
@@ -82,6 +84,26 @@
 
     // Smallest streams first, from kick.com's list that sorts this right but ignores the language:
     // filtered here by the content language, reading at most a few pages per call.
+    // Smallest first in one language: kick.com's ascending list has hardly any streams of one
+    // language in its first pages, so read the whole list of that language (a few hundred streams,
+    // 100 a call) from web.kick.com once and turn it round. Later pages come from that copy.
+    streamsAscLang: function (categoryId, page, cb) {
+      var key = 'ascl|' + (categoryId || '') + '|' + K.contentLanguage(), all = [], calls = 0;
+      function give() { var l = cursors[key], from = (page - 1) * 24; cb(null, l.slice(from, from + 24), l.length > from + 24); }
+      if (page > 1) { return cursors[key] ? give() : cb(null, [], false); }
+      (function next(cursor) {
+        K.http('GET', WEB + '/livestreams?limit=100&sort=viewer_count_desc' + langParam() + (categoryId ? '&category_id=' + categoryId : '') +
+          (cursor ? '&after=' + encodeURIComponent(cursor) : ''), null, function (err, d) {
+          var data = d && d.data, more = data && data.pagination && data.pagination.next_cursor, got = list(data && data.livestreams, normWeb);
+          if (err && !all.length) { return cb(err, [], false); }
+          all = all.concat(got);
+          if (!err && more && got.length && ++calls < 15) { return next(more); }
+          cursors[key] = all.sort(function (a, b) { return a.viewers - b.viewers; });
+          give();
+        });
+      })('');
+    },
+
     streamsAsc: function (categorySlug, page, cb) {
       var key = 'asc|' + (categorySlug || '') + '|' + K.contentLanguage(), lang = K.contentLanguage(), name = (lang === 'all' ? '' : K.langEnglish(lang)).toLowerCase();
       var out = [], scanned = 0;
@@ -111,18 +133,29 @@
 
     channel: function (slug, cb) { K.http('GET', SITE + '/api/v2/channels/' + encodeURIComponent(slug), null, cb); },
 
-    // A channel's videos. The running stream is included (live: true) while it lasts: its source is
-    // the recording so far, which the player uses for rewinding. Duration is in seconds.
+    // A channel's videos. The running stream is included (live: true) while it lasts: its recording
+    // so far is what the player rewinds in. Duration is in seconds. Kick no longer sends `source`
+    // here, so `url` is often empty: playback() turns the video's uuid into its playlist.
     channelVideos: function (slug, cb) {
       K.http('GET', SITE + '/api/v2/channels/' + encodeURIComponent(slug) + '/videos', null, function (err, d) {
         var list = (Array.isArray(d) ? d : []).map(function (x) {
           var th = x.thumbnail || {}, cat = (x.categories || [])[0] || {};
           return { id: x.id, live: !!x.is_live, title: x.session_title || '', duration: (Number(x.duration) || 0) / 1000, views: x.views || 0,
-            created: x.start_time || x.created_at, url: x.source, category: cat.name || '', categorySlug: cat.slug, mature: !!x.is_mature,
+            created: x.start_time || x.created_at, url: x.source || '', uuid: (x.video || {}).uuid, category: cat.name || '', categorySlug: cat.slug, mature: !!x.is_mature,
             lang: K.langName(x.language), kind: 'video',
             thumb: K.pickImage(th.srcset, th.src, 600) };
-        }).filter(function (v) { return v.url; });
+        }).filter(function (v) { return v.url || v.uuid; });
         cb(err, list);
+      });
+    },
+
+    // A video's playlists, as kick.com's player asks for them: dvr (a running stream's recording)
+    // and vod (a past broadcast). cb(err, {dvr, vod})
+    playback: function (uuid, cb) {
+      var body = { video_player: { player: { player_name: 'web' } }, video_session: { page_type: 'vod' }, user_session: { browser_lang: 'en' } };
+      K.http('POST', WEB + '/stream/' + encodeURIComponent(uuid) + '/playback', { body: body }, function (err, d) {
+        var p = (d && d.playback_url) || {};
+        cb(err, { dvr: p.dvr || '', vod: p.vod || '' });
       });
     },
 
@@ -171,6 +204,15 @@
     },
 
     search: function (q, cb) {
+      // kick.com/api/search wants 3 letters; the website's own search service also takes 1-2.
+      if (q.length < 3) {
+        return K.http('GET', 'https://search.kick.com/api/v1/search/enriched?query=' + encodeURIComponent(q), null, function (err, d) {
+          var x = (d && d.data) || {};
+          cb(err, { channels: (x.channels || []).map(function (c) {
+            return { slug: c.slug, name: c.username || c.slug, avatar: c.profile_picture, live: !!c.is_live, verified: !!c.is_verified, followers: c.follower_count || 0 };
+          }), categories: (x.categories || []).map(normCategory) });
+        });
+      }
       return K.http('GET', SITE + '/api/search?searched_word=' + encodeURIComponent(q), null, function (err, d) {
         var channels = ((d && d.channels) || []).map(function (c) {
           var u = c.user || {};

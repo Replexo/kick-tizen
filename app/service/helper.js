@@ -32,10 +32,11 @@ var PROXY_TARGET = /^https:\/\/([a-z0-9-]+\.)*kick\.com\//i;
 // Playlists and segments only from Kick and its video CDN (Amazon IVS). The helper answers any
 // local caller with open CORS (the app needs that), so without this list a web page in the TV's
 // browser could use it to read other machines on the home network.
-var MEDIA_HOST = /^([a-z0-9-]+\.)*(kick\.com|live-video\.net)$/i;
+// d26yk4zpyhjeeq.cloudfront.net: the past broadcasts behind web.kick.com/api/v1/stream/manifest.m3u8.
+var MEDIA_HOST = /^(([a-z0-9-]+\.)*(kick\.com|live-video\.net)|d26yk4zpyhjeeq\.cloudfront\.net)$/i;
 function allowed(target) { var u = url.parse(target || ''); return u.protocol === 'https:' && MEDIA_HOST.test(u.hostname || ''); }
 // A 1080p segment is about 2 MB in live streams and clips, 10.7 MB in recordings (10 s).
-var CACHE_MAX = 48 * 1024 * 1024, AHEAD_S = 24, SEG_IDLE_MS = 15000;
+var CACHE_MAX = 64 * 1024 * 1024, AHEAD_S = 24, SEG_IDLE_MS = 15000;
 
 // One kept-alive pool per host name: requests go to an IP address (see open()), and Cloudflare
 // serves several Kick names from one address, so pools must not be shared between names.
@@ -142,8 +143,8 @@ function segmentUrl(target, range, list, n) {
 
 // Kick TV never shows subtitles; without them AVPlay doesn't keep reloading three extra
 // playlists through here. `from` and `edge` (seconds) pass on to the media playlists, see media().
-function rewrite(text, src, from, edge) {
-  if (text.indexOf('#EXT-X-STREAM-INF') < 0) { return media(text, src, from, edge); }
+function rewrite(text, src, from, edge, warm) {
+  if (text.indexOf('#EXT-X-STREAM-INF') < 0) { return media(text, src, from, edge, warm); }
   function fix(uri) { return proxied(url.resolve(src, uri), from, edge); }
   var lines = text.split(/\r?\n/).filter(function (line) {
     return line.indexOf('#EXT-X-MEDIA:TYPE=SUBTITLES') !== 0;
@@ -176,7 +177,7 @@ function lowFirst(lines) {
 // segment before it can jump. The app passes a segment start time, so it knows the offset.
 // With `edge`, a live playlist lists only its newest `edge` seconds (player.js: 8 s for live streams).
 var SEGMENT_TAG = /^#EXT(INF|-X-(BYTERANGE|DISCONTINUITY|KEY|MAP|PROGRAM-DATE-TIME|DATERANGE|GAP|BITRATE))\b/;
-function media(text, src, from, edge) {
+function media(text, src, from, edge, warm) {
   var head = [], segs = [], tags = [], seq0 = 0, dseq = null, dur = 0, range = null, ends = {}, ended = false;
   text.split(/\r?\n/).forEach(function (line) {
     var m;
@@ -216,6 +217,7 @@ function media(text, src, from, edge) {
     t += segs[drop].dur;
     drop++;
   }
+  if (!ended && edge > 0) { remember(src, segs, seq0); }
   while (from > 0 && drop < segs.length - 1 && t + segs[drop].dur <= from + 0.05) { skip(); }
   // AVPlay starts about that far behind live (the official app's player keeps 6 s) instead of
   // three target durations back (18 s on Kick).
@@ -223,6 +225,8 @@ function media(text, src, from, edge) {
     var keep = 0, first = segs.length;
     while (first > 0 && keep < edge) { first--; keep += segs[first].dur; }
     while (drop < first) { skip(); }
+    // The app is about to open this stream (its card is focused): have these segments in memory.
+    if (warm) { segs.slice(drop).forEach(preload); }
   }
   var id = register(src, segs, seq0, ended), out = head.slice();
   // Kick declares 6 s for its 2 s segments; the real length keeps the short live list valid and
@@ -253,6 +257,49 @@ function media(text, src, from, edge) {
 function tagUri(line, src) {
   var m = /BYTERANGE="(\d+)@(\d+)"/.exec(line), r = m ? m[2] + '-' + (Number(m[2]) + Number(m[1]) - 1) : null;
   return line.replace(/,?BYTERANGE="[^"]*"/, '').replace(/URI="([^"]+)"/, function (all, uri) { return 'URI="' + segmentUrl(url.resolve(src, uri), r) + '"'; });
+}
+
+// Live streams: every segment their playlists listed (per resolution), with when it became the
+// newest one (this TV's clock, the same the app uses), so a short rewind replays what AVPlay
+// already downloaded (/mem.m3u8) instead of opening the stream's recording, which takes seconds.
+var live = {};
+function remember(src, list, seq0) {
+  var h = live[src] || (live[src] = { segs: [] }), last = h.segs.length ? h.segs[h.segs.length - 1].n : -1, now = Date.now(), after = 0, i;
+  h.at = now;
+  for (i = list.length - 1; i >= 0; i--) { list[i].newest = now - after * 1000; after += list[i].dur; }
+  list.forEach(function (s, j) {
+    var n = seq0 + j;
+    if (n > last) { h.segs.push({ n: n, url: s.url, range: s.range, key: s.key, dur: s.dur, newest: s.newest }); }
+  });
+  if (h.segs.length > 900) { h.segs.splice(0, h.segs.length - 900); }
+  var srcs = Object.keys(live).sort(function (a, b) { return live[b].at - live[a].at; });
+  srcs.slice(4).forEach(function (k) { delete live[k]; });
+}
+
+// The part of the live stream playing last that is still in memory, as a video starting at the
+// segment that was on screen at `at` (ms, this TV's clock): AVPlay plays about two segments
+// behind the newest. null when that moment isn't in memory any more.
+var SHOWN_LAG_MS = 4000;
+function memory(at) {
+  var src = Object.keys(live).sort(function (a, b) { return live[b].at - live[a].at; })[0];
+  if (!src) { return null; }
+  var all = live[src].segs, end = all.length, first, i;
+  function have(s) { var c = segs[s.key]; return !!c && c.done; }
+  while (end > 0 && !have(all[end - 1])) { end--; }
+  first = end;
+  while (first > 0 && have(all[first - 1]) && (first === end || all[first - 1].n === all[first].n - 1)) { first--; }
+  at -= SHOWN_LAG_MS;
+  if (first >= end || at < all[first].newest) { return null; }
+  for (i = first; i < end - 1 && all[i + 1].newest <= at; i++) { /* the segment then newest */ }
+  if (i >= end - 1) { return null; }
+  var part = all.slice(i, end), id = register('mem:' + src, part, part[0].n, true);
+  var longest = Math.ceil(part.reduce(function (most, s) { return Math.max(most, s.dur); }, 0)) || 2;
+  var out = ['#EXTM3U', '#EXT-X-VERSION:3', '#EXT-X-PLAYLIST-TYPE:VOD', '#EXT-X-TARGETDURATION:' + longest, '#EXT-X-MEDIA-SEQUENCE:' + part[0].n];
+  part.forEach(function (s) {
+    out.push('#EXTINF:' + s.dur.toFixed(3) + ',', segmentUrl(s.url, s.range, id, s.n));
+  });
+  out.push('#EXT-X-ENDLIST');
+  return out.join('\n') + '\n';
 }
 
 // Recently served media playlists, for the look-ahead: the segment requests name their playlist.
@@ -485,6 +532,7 @@ function lookAhead(id, n) {
   Object.keys(segs).forEach(function (k) { var s = segs[k]; if (!s.done && !s.subs.length && !want[k]) { s.abort(); } });
   pump();
 }
+function preload(s) { if (!segs[s.key]) { download(s.key, s.url, s.range, true); } }
 function pump() {
   var busy = Object.keys(segs).some(function (k) { return !segs[k].done; });
   while (!busy && queue.length) {
@@ -495,7 +543,7 @@ function pump() {
 
 // /f?u=<kick.com URL>: the app's API calls and images, so they skip the TV's 5 s name lookups.
 function proxy(req, res, target) {
-  var body = [], retried = false;
+  var body = [], retried = false, busyTries = 0;
   req.on('data', function (c) { body.push(c); });
   req.on('end', function () { forward(Buffer.concat(body)); });
   // The app gives up on requests all the time (tab changes, new search letters, images scrolled
@@ -516,6 +564,14 @@ function proxy(req, res, target) {
       up = request;
       up.on('response', function (r) {
         if (finished) { return r.resume(); }
+        // Kick answers 429 when many pictures load at once: wait a moment and ask again (twice).
+        if (r.statusCode === 429 && req.method === 'GET' && busyTries < 2 && !gone) {
+          r.resume();
+          busyTries++;
+          finished = true;
+          clearTimeout(timer);
+          return setTimeout(function () { if (!gone) { forward(data); } }, 800 * busyTries + Math.floor(Math.random() * 400));
+        }
         finished = true;
         var out = { 'Access-Control-Allow-Origin': '*' };
         ['content-type', 'content-length', 'cache-control', 'etag', 'last-modified'].forEach(function (k) { if (r.headers[k]) { out[k] = r.headers[k]; } });
@@ -565,6 +621,13 @@ module.exports.onStart = function () {
       if (!PROXY_TARGET.test(q.query.u || '')) { res.writeHead(403, CORS); return res.end(); }
       return proxy(req, res, q.query.u);
     }
+    if (q.pathname === '/mem.m3u8') {
+      var mem = memory(Number(q.query.at) || 0);
+      if (!mem) { res.writeHead(404, CORS); return res.end(); }
+      res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl', 'Content-Length': Buffer.byteLength(mem, 'utf8'),
+                           'Cache-Control': 'no-cache', 'Access-Control-Allow-Origin': '*' });
+      return res.end(mem, 'utf8');
+    }
     if (!allowed(q.query.u)) { res.writeHead(403, CORS); return res.end(); }
     if (/^\/s\.[a-z0-9]+$/.test(q.pathname)) { return serveSegment(req, res, q); }
     if (q.pathname !== '/p.m3u8') { res.writeHead(404); return res.end(); }
@@ -575,7 +638,7 @@ module.exports.onStart = function () {
       }
       // One bad playlist must not take the service down for the rest of the session.
       try {
-        var out = rewrite(text, q.query.u, Number(q.query.from) || 0, Math.min(30, Number(q.query.edge) || 0));
+        var out = rewrite(text, q.query.u, Number(q.query.from) || 0, Math.min(30, Number(q.query.edge) || 0), q.query.warm === '1');
         // Byte length, not Buffer.from: on the TV's Node 4.4 that is TypedArray.from and throws.
         res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl', 'Content-Length': Buffer.byteLength(out, 'utf8'),
                              'Cache-Control': 'no-cache', 'Access-Control-Allow-Origin': '*' });
